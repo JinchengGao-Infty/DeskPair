@@ -50,3 +50,14 @@ func main() {
 	flag.Parse()
 	runUI(strings.TrimSpace(*relay))
 }
+
+// These whole expressions are the only Windows session checks. Upterm uses
+// the system PowerShell executable without profiles or interactive input.
+var checks = []check{
+	{name: "本地时间", command: "Get-Date"},
+	{name: "时区", command: "[TimeZoneInfo]::Local.Id"},
+	{name: "系统版本", command: "[Environment]::OSVersion.VersionString"},
+	{name: "64 位系统", command: "[Environment]::Is64BitOperatingSystem"},
+	{name: "逻辑处理器数", command: "[Environment]::ProcessorCount"},
+	{name: "PowerShell 版本", command: "$PSVersionTable.PSVersion"},
+}

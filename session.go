@@ -1,4 +1,4 @@
-// DeskPair is an attended, per-command support window. It never grants a shell.
+// DeskPair is an attended support window. It never grants a shell.
 package main
 
 import (
@@ -37,7 +37,9 @@ var notice []byte
 
 type event struct {
 	kind, text, peer string
-	answer           chan bool
+	answer           chan decision
+	scope            string
+	revoke           func()
 	failed           bool
 }
 
@@ -46,6 +48,8 @@ type approvals struct {
 	events chan<- event
 	review sync.Mutex
 	peer   string
+	legacy bool
+	grant  *diagnosticGrant
 }
 
 func (a *approvals) send(e event) {
@@ -55,7 +59,7 @@ func (a *approvals) send(e event) {
 	}
 }
 
-func (a *approvals) ClearConnection(string) {} // No cached grants.
+func (a *approvals) ClearConnection(string) {} // Grants are tied to the invitation and pinned key.
 
 // Do not render a different command from the one the shell receives.
 func displayable(s string) bool {
@@ -81,8 +85,23 @@ func (a *approvals) CheckPermission(ctx context.Context, op consent.Operation, c
 	if a.peer != "" && client.Fingerprint != a.peer {
 		return consent.Deny, consent.ErrDenied
 	}
-	answer := make(chan bool, 1)
-	a.send(event{kind: "request", text: subjects[0], peer: client.Fingerprint, answer: answer})
+	raw := subjects[0]
+	scope := ""
+	if !a.legacy && diagnostic(raw) != nil {
+		if a.peer == client.Fingerprint && a.grant != nil && a.grant.active.Load() {
+			if ctx.Err() != nil || a.ctx.Err() != nil {
+				return consent.Deny, consent.ErrDenied
+			}
+			a.send(event{kind: "log", text: "本次诊断  " + raw})
+			if a.grant.active.Load() && ctx.Err() == nil && a.ctx.Err() == nil {
+				return consent.AllowConnection, nil
+			}
+			return consent.Deny, consent.ErrDenied
+		}
+		scope = diagnosticScope()
+	}
+	answer := make(chan decision, 1)
+	a.send(event{kind: "request", text: raw, peer: client.Fingerprint, answer: answer, scope: scope})
 	defer a.send(event{kind: "clear", answer: answer})
 	select {
 	case <-a.ctx.Done():
@@ -90,15 +109,21 @@ func (a *approvals) CheckPermission(ctx context.Context, op consent.Operation, c
 	case <-ctx.Done():
 		a.send(event{kind: "log", text: "请求已过期或取消"})
 		return consent.Deny, ctx.Err()
-	case ok := <-answer:
-		if !ok || ctx.Err() != nil || a.ctx.Err() != nil {
+	case choice := <-answer:
+		allowed := choice == allowOnce || (choice == allowDiagnostics && scope != "")
+		if !allowed || ctx.Err() != nil || a.ctx.Err() != nil {
 			a.send(event{kind: "log", text: "已拒绝  " + subjects[0]})
 			return consent.Deny, consent.ErrDenied
 		}
 		// Pin the first approved helper for this window. Each subsequent
 		// exec still passes through this checker, even on a multiplexed link.
 		a.peer = client.Fingerprint
-		a.send(event{kind: "log", text: "已允许  " + subjects[0]})
+		if choice == allowDiagnostics {
+			a.grant = new(diagnosticGrant)
+			a.grant.active.Store(true)
+			a.send(event{kind: "granted", text: "本次诊断已授权，清单外仍需逐条确认。", peer: a.peer, revoke: a.grant.revoke})
+		}
+		a.send(event{kind: "log", text: "已允许  " + raw})
 		return consent.AllowConnection, nil
 	}
 }
@@ -106,7 +131,7 @@ func (a *approvals) CheckPermission(ctx context.Context, op consent.Operation, c
 func serve(parent context.Context, events chan<- event, relay string, legacy bool) {
 	ctx, cancel := context.WithTimeout(parent, 30*time.Minute)
 	defer cancel()
-	a := &approvals{ctx: ctx, events: events}
+	a := &approvals{ctx: ctx, events: events, legacy: legacy}
 	err := a.run(cancel, relay, legacy)
 	message := "已结束协助"
 	failed := false

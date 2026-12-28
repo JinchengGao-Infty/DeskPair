@@ -1,6 +1,21 @@
 --- a/host/internal/guest_command.go
 +++ b/host/internal/guest_command.go
-@@ -384,7 +384,7 @@
+@@ -375,6 +375,14 @@
+ 		exitBeforeStart()
+ 		return
+ 	}
++	// DeskPair: a reviewed, fixed Unix diagnostic uses pinned executable
++	// arguments. It must not be resolved by a shell or by the user's PATH.
++	if fixed, ok := h.permissionChecker.(interface{ FixedCommand(string) []string }); ok {
++		if argv := fixed.FixedCommand(selection.RawCommand); argv != nil {
++			selection.Argv = argv
++		}
++	}
++
+ 	env := withoutHostSessionVars(append(os.Environ(), h.commandEnv...))
+ 	env = append(env, guestConnectionEnv(auth, h.hideClientIP)...)
+ 	if selection.ForcedExec {
+@@ -384,7 +392,7 @@
  	var ended, afterShutdown, endedInSession, observedOutcome atomic.Bool
  	var observedCode atomic.Int64
  	var joinedID string

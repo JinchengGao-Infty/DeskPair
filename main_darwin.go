@@ -11,3 +11,7 @@ func start(relay string, legacy bool) error {
 	runUI(relay)
 	return nil
 }
+
+func init() {
+	checks = append(checks, check{"macOS 版本", "sw_vers -productVersion", []string{"/usr/bin/sw_vers", "-productVersion"}})
+}

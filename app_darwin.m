@@ -5,6 +5,8 @@
 extern void dpStart(char *relay, int legacy);
 extern void dpStop(void);
 extern void dpAnswer(int allow);
+extern void dpGrant(void);
+extern void dpRevoke(void);
 extern void dpTick(void);
 
 @interface DPContent : NSView
@@ -16,14 +18,16 @@ extern void dpTick(void);
 
 @interface DPController : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property(copy) NSString *initialRelay;
-- (void)receive:(NSString *)kind text:(NSString *)text peer:(NSString *)peer;
+- (void)receive:(NSString *)kind text:(NSString *)text peer:(NSString *)peer scope:(NSString *)scope;
 @end
 
 @implementation DPController {
     NSWindow *_window;
-    NSTextField *_status, *_path, *_relay, *_caution, *_peer;
+    NSTextField *_status, *_path, *_relay, *_caution, *_peer, *_mode;
     NSTextView *_invite, *_command, *_history;
-    NSButton *_stop, *_apply, *_legacy, *_copy, *_reject, *_allow;
+    NSButton *_stop, *_apply, *_legacy, *_copy, *_reject, *_allow, *_grant, *_revoke;
+    NSAlert *_confirmation;
+    NSString *_scope, *_grantedPeer;
     NSDateFormatter *_clock;
     NSMutableArray<NSString *> *_lines;
     BOOL _active, _stopping, _reconnect, _quitting, _usingUpterm;
@@ -119,7 +123,10 @@ extern void dpTick(void);
     _copy = [self button:@"复制完整邀请" frame:NSMakeRect(540, 173, 124, 35) action:@selector(copyInvite:)];
     _copy.enabled = NO;
 
-    [self label:@"2    核对协助者的 SSH 指纹和本次 /bin/sh 命令" frame:NSMakeRect(22, 245, 636, 24) bold:YES];
+    [self label:@"2    核对协助者的 SSH 指纹和本次命令" frame:NSMakeRect(22, 245, 368, 24) bold:YES];
+    _mode = [self label:@"" frame:NSMakeRect(390, 245, 130, 24) bold:YES];
+    _mode.alignment = NSTextAlignmentRight;
+    _revoke = [self button:@"恢复逐条确认" frame:NSMakeRect(529, 237, 135, 35) action:@selector(revoke:)];
     _peer = [self label:@"" frame:NSMakeRect(22, 271, 636, 22) bold:NO];
     _peer.font = [NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightRegular];
     _peer.selectable = YES;
@@ -127,12 +134,15 @@ extern void dpTick(void);
     _command = [self textView:@"待确认命令" frame:NSMakeRect(22, 296, 636, 108)];
     NSString *warning = geteuid() == 0
         ? @"当前以 root 身份运行，命令能修改整个系统。请退出后以普通用户重新打开。"
-        : @"请读完全部命令。允许后，命令会以你的账户运行，能读写文件、启动程序。";
+        : @"请读完全部命令。普通命令经 /bin/sh 以你的账户运行，能读写文件、启动程序。";
     [self label:warning frame:NSMakeRect(22, 412, 636, 21) bold:NO];
-    [self label:@"60 秒内未确认会自动拒绝" frame:NSMakeRect(22, 448, 350, 21) bold:NO];
+    [self label:@"60 秒内未确认会自动拒绝" frame:NSMakeRect(22, 448, 235, 21) bold:NO];
+    _grant = [self button:@"授权本次诊断" frame:NSMakeRect(260, 440, 148, 35) action:@selector(confirmGrant:)];
+    _grant.toolTip = @"仅限清单内的固定只读检查。点击后可先查看清单。";
     _reject = [self button:@"拒绝" frame:NSMakeRect(416, 440, 116, 35) action:@selector(decide:)];
     _allow = [self button:@"允许一次" frame:NSMakeRect(540, 440, 124, 35) action:@selector(decide:)];
     _window.defaultButtonCell = nil;
+    [self showGrant:nil];
     [self resetReview];
 
     [self label:@"本次记录" frame:NSMakeRect(22, 481, 128, 21) bold:YES];
@@ -157,9 +167,59 @@ extern void dpTick(void);
 }
 
 - (void)resetReview {
-    _allow.enabled = _reject.enabled = NO;
+    _allow.enabled = _reject.enabled = _grant.enabled = NO;
+    _scope = nil;
+    NSAlert *expired = _confirmation;
+    _confirmation = nil;
+    if (expired.window.sheetParent == _window) {
+        [_window endSheet:expired.window returnCode:NSModalResponseCancel];
+    }
     _command.string = @"";
-    _peer.stringValue = @"暂无待确认的命令";
+    _peer.stringValue = _grantedPeer ?: @"暂无待确认的命令";
+}
+
+- (void)showGrant:(NSString *)peer {
+    _grantedPeer = peer;
+    [_mode setFrameOrigin:NSMakePoint(peer ? 390 : 528, 245)];
+    _mode.stringValue = peer ? @"本次诊断已授权" : @"逐条确认";
+    _mode.textColor = peer ? NSColor.systemOrangeColor : NSColor.secondaryLabelColor;
+    _revoke.hidden = !peer;
+    if (!_allow.enabled) _peer.stringValue = peer ?: @"暂无待确认的命令";
+}
+
+- (void)confirmGrant:(id)sender {
+    if (!_grant.enabled || !_scope.length || _confirmation) return;
+    NSAlert *alert = [[NSAlert alloc] init];
+    _confirmation = alert;
+    alert.messageText = @"授权这位协助者进行本次诊断？";
+    alert.informativeText = @"确认后会执行当前检查，并允许这位协助者重复运行清单内的只读检查。其他命令仍需逐条确认。授权随本次协助结束，最长 30 分钟，可随时点击「恢复逐条确认」撤销。";
+    NSString *details = [NSString stringWithFormat:@"SSH 指纹\n%@\n\n当前检查   %@\n\n允许的只读检查\n%@",
+                         _peer.stringValue, _command.string, _scope];
+    NSTextField *list = [NSTextField wrappingLabelWithString:details];
+    list.selectable = YES;
+    list.font = [NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightRegular];
+    CGFloat height = [list.cell cellSizeForBounds:NSMakeRect(0, 0, 504, CGFLOAT_MAX)].height;
+    list.frame = NSMakeRect(0, 0, 504, ceil(height) + 4);
+    alert.accessoryView = list;
+    [alert addButtonWithTitle:@"取消"].keyEquivalent = @"\r";
+    [alert addButtonWithTitle:@"授权本次诊断"].keyEquivalent = @"";
+    [alert beginSheetModalForWindow:_window completionHandler:^(NSModalResponse result) {
+        // Expiry, cancellation and reconnect invalidate the exact sheet before
+        // dismissing it. A late callback must never act on the next request.
+        if (self->_confirmation != alert) return;
+        self->_confirmation = nil;
+        if (result != NSAlertSecondButtonReturn || !self->_grant.enabled) return;
+        [self resetReview];
+        self->_status.stringValue = @"已就绪  ·  等待请求";
+        dpGrant();
+    }];
+}
+
+- (void)revoke:(id)sender {
+    if (!_grantedPeer) return;
+    dpRevoke();
+    [self showGrant:nil];
+    [self record:@"已撤销本次诊断授权，恢复逐条确认。"];
 }
 
 - (void)startSession {
@@ -184,6 +244,7 @@ extern void dpTick(void);
 - (void)endSession {
     dpStop();
     _stopping = YES;
+    [self showGrant:nil];
     [self resetReview];
     _invite.string = _path.stringValue = @"";
     _copy.enabled = _apply.enabled = _legacy.enabled = _relay.enabled = NO;
@@ -238,7 +299,7 @@ extern void dpTick(void);
     [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:files];
 }
 
-- (void)receive:(NSString *)kind text:(NSString *)text peer:(NSString *)peer {
+- (void)receive:(NSString *)kind text:(NSString *)text peer:(NSString *)peer scope:(NSString *)scope {
     if ([kind isEqualToString:@"end"]) {
         [self endSession];
         _active = NO;
@@ -260,16 +321,22 @@ extern void dpTick(void);
             _invite.string = text;
             _copy.enabled = YES;
             _status.stringValue = @"已就绪  ·  等待请求";
-            [self record:@"每条命令都需要单独确认，关闭窗口即可结束协助。"];
+            [self record:_usingUpterm ? @"兼容模式仅支持逐条确认，关闭窗口即可结束协助。"
+                                      : @"默认逐条确认。仅固定只读检查可授权本次诊断，关闭窗口即可结束协助。"];
         } else if ([kind isEqualToString:@"path"] && !_usingUpterm) {
             _path.stringValue = [@"端到端加密  ·  " stringByAppendingString:text];
         } else if ([kind isEqualToString:@"request"]) {
             _status.stringValue = @"有新请求  ·  请确认";
             _peer.stringValue = peer;
             _command.string = text;
+            _scope = scope;
+            _grant.enabled = scope.length > 0 && !_grantedPeer;
             [_command scrollRangeToVisible:NSMakeRange(0, 0)];
             _reject.enabled = _allow.enabled = YES;
             [NSApp requestUserAttention:NSInformationalRequest];
+        } else if ([kind isEqualToString:@"granted"]) {
+            [self showGrant:peer];
+            [self record:text];
         } else if ([kind isEqualToString:@"clear"]) {
             [self resetReview];
             _status.stringValue = @"已就绪  ·  等待请求";
@@ -321,6 +388,6 @@ void dpRun(const char *relay) {
     }
 }
 
-void dpShow(const char *kind, const char *text, const char *peer) {
-    [controller receive:@(kind) text:@(text) peer:@(peer)];
+void dpShow(const char *kind, const char *text, const char *peer, const char *scope) {
+    [controller receive:@(kind) text:@(text) peer:@(peer) scope:@(scope)];
 }

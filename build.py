@@ -9,7 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "dist"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 NOTICES = ("LICENSE", "NOTICE", "THIRD_PARTY.txt")
 
 

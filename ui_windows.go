@@ -17,13 +17,16 @@ type deskWindow struct {
 	heading, normal, emphasis, mono            uintptr
 	status, peer, invitation, command, history uintptr
 	copyBtn, allow, reject, stop               uintptr
+	mode, grant, restore                       uintptr
 	relay, legacy, apply, path, caution        uintptr
 	dpi                                        int
 	events                                     chan event
 	cancel                                     context.CancelFunc
 	next                                       *connectionChoice
 	usingUpterm                                bool
-	answer                                     chan bool
+	pending                                    *event
+	revoke                                     func()
+	grantedPeer                                string
 	link                                       string
 	lines                                      []string
 	stopping, ended, closing                   bool
@@ -48,6 +51,9 @@ const (
 	idLegacy
 	idApply
 	idPath
+	idGrant
+	idRestore
+	idMode
 	windowWidth  = 740
 	windowHeight = 698
 )
@@ -140,7 +146,10 @@ func (d *deskWindow) layout() {
 	label("1     邀请需保密，只私发给信任的协助者", d.emphasis, 24, 150, 692, 25)
 	d.invitation = control("EDIT", "", multiline, idInvite, d.font("Consolas", 14, 400), 24, 179, 548, 65)
 	d.copyBtn = button("复制完整邀请", idCopy, 584, 192, 132)
-	label("2     核对协助者的指纹和本次 PowerShell 命令", d.emphasis, 24, 260, 692, 26)
+	label("2     核对协助者的指纹和本次 PowerShell 命令", d.emphasis, 24, 260, 388, 26)
+	d.mode = control("STATIC", "逐条确认", 0x82, idMode, d.emphasis, 413, 260, 159, 26)
+	d.restore = button("恢复逐条确认", idRestore, 584, 250, 132)
+	user32.NewProc("ShowWindow").Call(d.restore, 0)
 	d.peer = label("等待命令请求", d.mono, 24, 288, 692, 24)
 	d.command = control("EDIT", "", multiline, idCommand, d.mono, 24, 315, 692, 129)
 	warning := "请读完全部命令。批准后会以你的账户执行，可以读写文件、运行程序。"
@@ -148,7 +157,8 @@ func (d *deskWindow) layout() {
 		warning = "当前是管理员权限，命令能修改整个系统。建议关闭后以普通用户重新打开。"
 	}
 	label(warning, d.normal, 24, 453, 692, 24)
-	label("60 秒内未确认会自动拒绝", d.normal, 24, 494, 395, 24)
+	label("60 秒内未确认会自动拒绝", d.normal, 24, 494, 253, 24)
+	d.grant = button("授权本次诊断", idGrant, 284, 484, 152)
 	d.reject = button("拒绝", idReject, 450, 484, 120)
 	d.allow = button("允许一次", idAllow, 584, 484, 132)
 	label("本次记录", d.emphasis, 24, 532, 692, 25)
@@ -160,11 +170,16 @@ func (d *deskWindow) layout() {
 }
 
 func (d *deskWindow) resetReview() {
-	d.answer = nil
+	d.pending = nil
+	enableWindow.Call(d.grant, 0)
 	enableWindow.Call(d.allow, 0)
 	enableWindow.Call(d.reject, 0)
 	labelText(d.command, "")
-	labelText(d.peer, "暂无待确认的命令")
+	if d.grantedPeer != "" {
+		labelText(d.peer, d.grantedPeer)
+	} else {
+		labelText(d.peer, "暂无待确认的命令")
+	}
 }
 
 func (d *deskWindow) record(text string) {
@@ -228,6 +243,7 @@ func (d *deskWindow) stopSession() {
 	}
 	d.stopping = true
 	d.cancel()
+	d.restoreReview()
 	d.resetReview()
 	d.link = ""
 	labelText(d.invitation, "")
@@ -265,13 +281,26 @@ func (d *deskWindow) consume(e event) {
 		labelText(d.invitation, d.link)
 		enableWindow.Call(d.copyBtn, 1)
 		labelText(d.status, "已就绪   ·   等待请求")
-		d.record("会话最长 30 分钟，每次运行命令前都需要你确认。")
-	case "request":
-		if d.stopping || d.answer != nil {
-			e.answer <- false
+		d.record("会话最长 30 分钟。默认逐条确认，仅清单内的只读检查可授权本次诊断。")
+	case "granted":
+		if d.stopping {
+			e.revoke()
 			return
 		}
-		d.answer = e.answer
+		d.revoke, d.grantedPeer = e.revoke, e.peer
+		labelText(d.peer, e.peer)
+		labelText(d.mode, "本次诊断已授权")
+		user32.NewProc("ShowWindow").Call(d.restore, 5)
+		d.record(e.text)
+	case "request":
+		if d.stopping || d.pending != nil {
+			e.answer <- denyCommand
+			return
+		}
+		d.pending = &e
+		if e.scope != "" {
+			enableWindow.Call(d.grant, 1)
+		}
 		labelText(d.status, "有新请求   ·   请确认")
 		labelText(d.peer, e.peer)
 		labelText(d.command, e.text)
@@ -279,7 +308,7 @@ func (d *deskWindow) consume(e event) {
 		enableWindow.Call(d.allow, 1)
 		user32.NewProc("FlashWindow").Call(d.hwnd, 1)
 	case "clear":
-		if d.answer != nil && d.answer == e.answer {
+		if d.pending != nil && d.pending.answer == e.answer {
 			d.resetReview()
 			labelText(d.status, "已就绪   ·   等待请求")
 		}
@@ -332,13 +361,53 @@ func (d *deskWindow) click(id uintptr) {
 			user32.NewProc("SetFocus").Call(d.invitation)
 			sendMessage.Call(d.invitation, 0xb1, 0, ^uintptr(0))
 		}
-	case idReject, idAllow:
-		if d.answer == nil || d.stopping {
+	case idRestore:
+		if d.revoke != nil {
+			d.restoreReview()
+			d.record("已撤销本次诊断授权，恢复逐条确认。")
+		}
+	case idGrant:
+		request := d.pending
+		if request == nil || request.scope == "" || d.stopping || d.revoke != nil {
 			return
 		}
-		d.answer <- id == idAllow
-		d.resetReview()
-		labelText(d.status, "已就绪   ·   等待请求")
+		message := "即将执行  " + request.text + "\nSSH 指纹  " + request.peer +
+			"\n\n允许这位协助者在本次协助中重复运行以下只读检查吗？\n\n" + request.scope +
+			"\n\n其他命令仍需逐条确认。授权最长 30 分钟，可随时点击「恢复逐条确认」撤销。"
+		// A nested message loop may process expiry or reconnect while the
+		// confirmation is open. Never transfer a click to another request.
+		result, _, _ := user32.NewProc("MessageBoxW").Call(d.hwnd, uintptr(unsafe.Pointer(wide(message))),
+			uintptr(unsafe.Pointer(wide("DeskPair · 授权本次诊断"))), 0x124) // YESNO, question, No by default
+		if result == 6 && d.pending == request {
+			d.decide(allowDiagnostics)
+		}
+	case idReject:
+		d.decide(denyCommand)
+	case idAllow:
+		d.decide(allowOnce)
+	}
+}
+
+func (d *deskWindow) decide(choice decision) {
+	if d.pending == nil || d.stopping {
+		return
+	}
+	d.pending.answer <- choice
+	d.resetReview()
+	labelText(d.status, "已就绪   ·   等待请求")
+}
+
+func (d *deskWindow) restoreReview() {
+	if d.revoke == nil {
+		return
+	}
+	d.revoke()
+	d.revoke = nil
+	d.grantedPeer = ""
+	labelText(d.mode, "逐条确认")
+	user32.NewProc("ShowWindow").Call(d.restore, 0)
+	if d.pending == nil {
+		labelText(d.peer, "暂无待确认的命令")
 	}
 }
 
@@ -432,7 +501,7 @@ func (d *deskWindow) proc(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 		if l == d.status || l == d.path {
 			setTextColor.Call(w, 0x98561a)
 		}
-		if l == d.caution || l == d.path && d.usingUpterm {
+		if l == d.caution || l == d.path && d.usingUpterm || l == d.mode && d.revoke != nil {
 			setTextColor.Call(w, 0x273399)
 		}
 		gdi32.NewProc("SetBkColor").Call(w, 0xfbf8f5)
