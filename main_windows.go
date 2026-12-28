@@ -5,6 +5,7 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"flag"
 	"fmt"
 	"log/slog"
 	"os"
@@ -130,11 +131,11 @@ func (a *approvals) CheckPermission(ctx context.Context, op consent.Operation, c
 	}
 }
 
-func serve(parent context.Context, events chan<- event) {
+func serve(parent context.Context, events chan<- event, relay string, legacy bool) {
 	ctx, cancel := context.WithTimeout(parent, 30*time.Minute)
 	defer cancel()
 	a := &approvals{ctx: ctx, events: events}
-	err := a.run(cancel)
+	err := a.run(cancel, relay, legacy)
 	message := "已结束协助"
 	switch {
 	case parent.Err() != nil:
@@ -148,7 +149,7 @@ func serve(parent context.Context, events chan<- event) {
 	events <- event{kind: "end", text: message}
 }
 
-func (a *approvals) run(stop context.CancelFunc) error {
+func (a *approvals) run(stop context.CancelFunc, relay string, legacy bool) error {
 	system, err := windows.GetSystemDirectory()
 	if err != nil {
 		return err
@@ -157,6 +158,23 @@ func (a *approvals) run(stop context.CancelFunc) error {
 	if err != nil {
 		return err
 	}
+	h := &host.Host{
+		Logger:            slog.New(slog.DiscardHandler),
+		KeepAliveDuration: 30 * time.Second,
+		// Upterm requires a primary PTY. It just waits, with no attach socket.
+		Command:            []string{filepath.Join(system, "cmd.exe"), "/D", "/C", "pause"},
+		CommandDir:         home,
+		SFTPDisabled:       true,
+		ForwardingDisabled: true,
+		PermissionChecker:  a,
+	}
+	if legacy {
+		return a.upterm(h, stop)
+	}
+	return a.encrypted(h, stop, relay)
+}
+
+func (a *approvals) upterm(h *host.Host, stop context.CancelFunc) error {
 	dir, err := os.MkdirTemp("", "dp-")
 	if err != nil {
 		return err
@@ -174,45 +192,37 @@ func (a *approvals) run(stop context.CancelFunc) error {
 	if err != nil {
 		return err
 	}
+	h.Host = "wss://uptermd.upterm.dev:443"
+	h.HostKeyCallback = verify
+	h.IdentitiesOnly = true
+	h.Signers = signers
+	h.AdminSocketFile = filepath.Join(dir, "s")
 	var invitation string
-	h := host.AttendedHost{
-		Host:              "wss://uptermd.upterm.dev:443",
-		HostKeyCallback:   verify,
-		Signers:           signers,
-		IdentitiesOnly:    true,
-		AdminSocketFile:   filepath.Join(dir, "s"),
-		Logger:            slog.New(slog.DiscardHandler),
-		KeepAliveDuration: 30 * time.Second,
-		// Upterm requires a primary PTY. It just waits, with no attach socket.
-		Command:            []string{filepath.Join(system, "cmd.exe"), "/D", "/C", "pause"},
-		CommandDir:         home,
-		SFTPDisabled:       true,
-		ForwardingDisabled: true,
-		PermissionChecker:  a,
-		SessionCreatedCallback: func(_ context.Context, s *api.GetSessionResponse) error {
-			if s.GetSshUser() == "" {
-				return fmt.Errorf("中继未返回 SSH 会话地址")
-			}
-			invitation = "ssh -T -n " + s.GetSshUser() + "@uptermd.upterm.dev Get-Date"
-			return nil
-		},
-		SessionReadyCallback: func(status string) {
-			if status != "ready" {
-				stop()
-				return
-			}
-			a.send(event{kind: "ready", text: invitation})
-		},
-		TunnelCallback: func(e host.TunnelEvent) {
-			if !e.Up || e.RouteChanged {
-				stop()
-			}
-		},
-		ClientLeftCallback: func(c *api.Client) { a.send(event{kind: "log", text: "远程命令连接已关闭"}) },
+	h.SessionCreatedCallback = func(_ context.Context, s *api.GetSessionResponse) error {
+		if s.GetSshUser() == "" {
+			return fmt.Errorf("中继未返回 SSH 会话地址")
+		}
+		invitation = "ssh -T -n " + s.GetSshUser() + "@uptermd.upterm.dev Get-Date"
+		return nil
 	}
+	h.SessionReadyCallback = func(status string) {
+		if status != "ready" {
+			stop()
+			return
+		}
+		a.send(event{kind: "ready", text: invitation})
+	}
+	h.TunnelCallback = func(e host.TunnelEvent) {
+		if !e.Up || e.RouteChanged {
+			stop()
+		}
+	}
+	h.ClientLeftCallback = func(c *api.Client) { a.send(event{kind: "log", text: "远程命令连接已关闭"}) }
 	return h.Run(a.ctx)
 }
 
 func main() {
-	runUI()
+	relay := flag.String("relay", "", "DERP hostname with optional TLS port")
+	flag.Parse()
+	runUI(strings.TrimSpace(*relay))
 }

@@ -17,14 +17,22 @@ type deskWindow struct {
 	heading, normal, emphasis, mono            uintptr
 	status, peer, invitation, command, history uintptr
 	copyBtn, allow, reject, stop               uintptr
+	relay, legacy, apply, path, caution        uintptr
 	dpi                                        int
 	events                                     chan event
 	cancel                                     context.CancelFunc
+	next                                       *connectionChoice
+	usingUpterm                                bool
 	answer                                     chan bool
 	link                                       string
 	lines                                      []string
 	stopping, ended, closing                   bool
 	closeBy                                    time.Time
+}
+
+type connectionChoice struct {
+	relay  string
+	legacy bool
 }
 
 const (
@@ -36,6 +44,12 @@ const (
 	idCommand
 	idHistory
 	idLicense
+	idRelay
+	idLegacy
+	idApply
+	idPath
+	windowWidth  = 740
+	windowHeight = 698
 )
 
 var (
@@ -113,26 +127,34 @@ func (d *deskWindow) layout() {
 		return control("BUTTON", title, tab|ownerDraw, id, d.emphasis, x, y, w, 36)
 	}
 	label("DeskPair", d.heading, 24, 15, 130, 39)
-	d.status = label("正在连接公共中继…", d.emphasis, 164, 24, 368, 27)
-	d.stop = button("结束协助", idStop, 544, 16, 132)
-	label("1     复制邀请，私下发给你信任的协助者", d.emphasis, 24, 71, 644, 25)
-	d.invitation = control("EDIT", "", readonly|0x80, idInvite, d.font("Consolas", 14, 400), 24, 106, 508, 26)
-	d.copyBtn = button("复制邀请", idCopy, 544, 100, 132)
-	label("2     核对协助者的 SSH 指纹和本次 PowerShell 命令", d.emphasis, 24, 157, 652, 26)
-	d.peer = label("等待命令请求", d.mono, 24, 186, 652, 24)
-	d.command = control("EDIT", "", multiline, idCommand, d.mono, 24, 214, 652, 136)
+	d.status = label("", d.emphasis, 157, 24, 206, 26)
+	d.path = control("STATIC", "", 0x80, idPath, d.normal, 366, 25, 210, 25)
+	d.stop = button("结束协助", idStop, 584, 16, 132)
+	label("DERP 中继", d.emphasis, 24, 74, 93, 26)
+	d.relay = control("EDIT", "", tab|0x80, idRelay, d.normal, 118, 71, 454, 26)
+	sendMessage.Call(d.relay, 0x1501, 1, uintptr(unsafe.Pointer(wide("留空自动选择，或填域名，如 derp.example.org:8443")))) // EM_SETCUEBANNER
+	d.apply = button("应用并重连", idApply, 584, 65, 132)
+	d.legacy = control("BUTTON", "使用 Upterm 兼容模式", tab|3, idLegacy, d.normal, 24, 108, 194, 26)
+	d.caution = label("仅兼容模式下，中继可查看命令和结果。", d.normal, 227, 111, 489, 24)
+
+	label("1     邀请需保密，只私发给信任的协助者", d.emphasis, 24, 150, 692, 25)
+	d.invitation = control("EDIT", "", multiline, idInvite, d.font("Consolas", 14, 400), 24, 179, 548, 65)
+	d.copyBtn = button("复制完整邀请", idCopy, 584, 192, 132)
+	label("2     核对协助者的指纹和本次 PowerShell 命令", d.emphasis, 24, 260, 692, 26)
+	d.peer = label("等待命令请求", d.mono, 24, 288, 692, 24)
+	d.command = control("EDIT", "", multiline, idCommand, d.mono, 24, 315, 692, 129)
 	warning := "请读完全部命令。批准后会以你的账户执行，可以读写文件、运行程序。"
 	if windows.GetCurrentProcessToken().IsElevated() {
 		warning = "当前是管理员权限，命令能修改整个系统。建议关闭后以普通用户重新打开。"
 	}
-	label(warning, d.normal, 24, 359, 652, 24)
-	label("60 秒内未确认会自动拒绝", d.normal, 24, 402, 360, 24)
-	d.reject = button("拒绝", idReject, 410, 392, 120)
-	d.allow = button("允许一次", idAllow, 544, 392, 132)
-	label("本次记录", d.emphasis, 24, 443, 652, 25)
-	d.history = control("EDIT", "", multiline, idHistory, d.normal, 24, 472, 652, 82)
-	label("Upterm 公共中继可见通信内容，请勿传递密码或密钥。", d.normal, 24, 571, 505, 27)
-	button("软件许可", idLicense, 544, 562, 132)
+	label(warning, d.normal, 24, 453, 692, 24)
+	label("60 秒内未确认会自动拒绝", d.normal, 24, 494, 395, 24)
+	d.reject = button("拒绝", idReject, 450, 484, 120)
+	d.allow = button("允许一次", idAllow, 584, 484, 132)
+	label("本次记录", d.emphasis, 24, 532, 692, 25)
+	d.history = control("EDIT", "", multiline, idHistory, d.normal, 24, 561, 692, 78)
+	label("请勿在命令或输出中包含密码和密钥。重新连接后需发送新邀请。", d.normal, 24, 661, 548, 27)
+	button("软件许可", idLicense, 584, 651, 132)
 	enableWindow.Call(d.copyBtn, 0)
 	d.resetReview()
 }
@@ -155,7 +177,52 @@ func (d *deskWindow) record(text string) {
 	sendMessage.Call(d.history, 0x00b7, 0, 0)                   // EM_SCROLLCARET
 }
 
+func (d *deskWindow) legacySelected() bool {
+	checked, _, _ := sendMessage.Call(d.legacy, 0xf0, 0, 0) // BM_GETCHECK
+	return checked == 1
+}
+
+func (d *deskWindow) settings() connectionChoice {
+	if d.legacySelected() {
+		return connectionChoice{legacy: true}
+	}
+	length, _, _ := user32.NewProc("GetWindowTextLengthW").Call(d.relay)
+	buf := make([]uint16, length+1)
+	user32.NewProc("GetWindowTextW").Call(d.relay, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	return connectionChoice{relay: strings.TrimSpace(windows.UTF16ToString(buf))}
+}
+
+// Never reuse a queue across sessions. In-flight requests from the previous
+// host must not populate the new window, even if the relay name is unchanged.
+func (d *deskWindow) startSession(choice connectionChoice) {
+	ctx, cancel := context.WithCancel(context.Background())
+	d.cancel = cancel
+	d.events = make(chan event, 32)
+	d.next = nil
+	d.stopping, d.ended = false, false
+	d.usingUpterm = choice.legacy
+	labelText(d.status, "正在连接…")
+	labelText(d.stop, "结束协助")
+	enableWindow.Call(d.stop, 1)
+	enableWindow.Call(d.apply, 1)
+	if choice.legacy {
+		labelText(d.path, "Upterm  ·  中继可见内容")
+		d.record("已选择 Upterm，中继可查看命令和结果。")
+	} else {
+		labelText(d.path, "Tailcat  ·  端到端加密")
+		if choice.relay == "" {
+			d.record("自动选择公共 DERP 中继，连接后尝试直连。")
+		} else {
+			d.record("使用指定的 DERP 中继，连接后尝试直连。")
+		}
+	}
+	go serve(ctx, d.events, choice.relay, choice.legacy)
+}
+
 func (d *deskWindow) stopSession() {
+	if d.next == nil {
+		enableWindow.Call(d.stop, 0)
+	}
 	if d.stopping {
 		return
 	}
@@ -164,8 +231,9 @@ func (d *deskWindow) stopSession() {
 	d.resetReview()
 	d.link = ""
 	labelText(d.invitation, "")
+	labelText(d.path, "")
 	labelText(d.status, "正在结束协助…")
-	enableWindow.Call(d.stop, 0)
+	enableWindow.Call(d.apply, 0)
 	enableWindow.Call(d.copyBtn, 0)
 }
 
@@ -173,13 +241,22 @@ func (d *deskWindow) consume(e event) {
 	switch e.kind {
 	case "end":
 		d.stopSession()
+		d.record(e.text)
+		if d.next != nil && !d.closing {
+			d.startSession(*d.next)
+			return
+		}
 		d.ended = true
 		labelText(d.status, "协助已结束")
-		d.record(e.text)
 		labelText(d.stop, "关闭")
 		enableWindow.Call(d.stop, 1)
+		enableWindow.Call(d.apply, 1)
 	case "log":
 		d.record(e.text)
+	case "path":
+		if !d.stopping && !d.usingUpterm {
+			labelText(d.path, "端到端加密  ·  "+e.text)
+		}
 	case "ready":
 		if d.stopping {
 			return
@@ -211,6 +288,27 @@ func (d *deskWindow) consume(e event) {
 
 func (d *deskWindow) click(id uintptr) {
 	switch id {
+	case idLegacy:
+		if d.legacySelected() {
+			enableWindow.Call(d.relay, 0)
+			labelText(d.caution, "应用后，Upterm 中继可查看命令和结果。")
+		} else {
+			enableWindow.Call(d.relay, 1)
+			labelText(d.caution, "仅兼容模式下，中继可查看命令和结果。")
+		}
+	case idApply:
+		if d.closing || d.stopping && !d.ended {
+			return
+		}
+		choice := d.settings()
+		if d.ended {
+			d.startSession(choice)
+			return
+		}
+		d.next = &choice
+		d.stopSession()
+		labelText(d.status, "等待旧连接结束…")
+		labelText(d.stop, "取消重连")
 	case idLicense:
 		if err := showLicenses(); err != nil {
 			d.record("无法打开软件许可 " + err.Error())
@@ -220,7 +318,9 @@ func (d *deskWindow) click(id uintptr) {
 			user32.NewProc("DestroyWindow").Call(d.hwnd)
 			return
 		}
+		d.next = nil
 		d.stopSession()
+		labelText(d.status, "正在结束协助…")
 	case idCopy:
 		if d.link == "" {
 			return
@@ -316,20 +416,24 @@ func (d *deskWindow) proc(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 			d.click(w & 0xffff)
 		}
 	case 0x0113: // WM_TIMER
-		for n := len(d.events); n > 0 && !d.ended; n-- {
-			d.consume(<-d.events)
+		queue := d.events
+		for n := len(queue); n > 0 && queue == d.events && !d.ended; n-- {
+			d.consume(<-queue)
 		}
 		if d.closing && (d.ended || !time.Now().Before(d.closeBy)) {
 			user32.NewProc("DestroyWindow").Call(hwnd)
 		}
-	case 0x0138: // WM_CTLCOLORSTATIC also handles read-only edit controls.
+	case 0x0133, 0x0135, 0x0138: // WM_CTLCOLOREDIT, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC
 		setTextColor.Call(w, 0x422c19)
-		if l == d.invitation || l == d.command || l == d.history {
+		if l == d.invitation || l == d.command || l == d.history || l == d.relay {
 			gdi32.NewProc("SetBkColor").Call(w, 0xffffff)
 			return d.paper
 		}
-		if l == d.status {
+		if l == d.status || l == d.path {
 			setTextColor.Call(w, 0x98561a)
+		}
+		if l == d.caution || l == d.path && d.usingUpterm {
+			setTextColor.Call(w, 0x273399)
 		}
 		gdi32.NewProc("SetBkColor").Call(w, 0xfbf8f5)
 		return d.background
@@ -343,6 +447,7 @@ func (d *deskWindow) proc(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 		}
 		if !d.closing {
 			d.closing = true
+			d.next = nil
 			d.closeBy = time.Now().Add(3 * time.Second)
 			d.stopSession()
 		}
@@ -355,19 +460,17 @@ func (d *deskWindow) proc(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 	return 0
 }
 
-func runUI() {
+func runUI(relay string) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	d := &deskWindow{cancel: cancel, events: make(chan event, 32)}
+	d := &deskWindow{ended: true}
 
 	dpi, _, _ := user32.NewProc("GetDpiForSystem").Call()
 	d.dpi = int(dpi)
 	var area winRect
 	user32.NewProc("SystemParametersInfoW").Call(0x30, 0, uintptr(unsafe.Pointer(&area)), 0)
 	width, height := int(area.right-area.left), int(area.bottom-area.top)
-	d.dpi = min(d.dpi, (width-20)*96/700, (height-56)*96/605)
+	d.dpi = min(d.dpi, (width-20)*96/windowWidth, (height-56)*96/windowHeight)
 	d.instance, _, _ = kernel32.NewProc("GetModuleHandleW").Call(0)
 	d.background, _, _ = gdi32.NewProc("CreateSolidBrush").Call(0xfbf8f5)
 	d.paper, _, _ = gdi32.NewProc("CreateSolidBrush").Call(0xffffff)
@@ -378,7 +481,7 @@ func runUI() {
 		panic(err)
 	}
 	const style = 0x00ca0000 // WS_CAPTION, WS_SYSMENU, WS_MINIMIZEBOX
-	box := winRect{right: int32(d.px(700)), bottom: int32(d.px(605))}
+	box := winRect{right: int32(d.px(windowWidth)), bottom: int32(d.px(windowHeight))}
 	user32.NewProc("AdjustWindowRect").Call(uintptr(unsafe.Pointer(&box)), style, 0)
 	cx, cy := int(box.right-box.left), int(box.bottom-box.top)
 	hwnd, _, err := createWindow.Call(0, uintptr(unsafe.Pointer(class.name)), uintptr(unsafe.Pointer(wide("DeskPair 远程协助"))),
@@ -392,7 +495,9 @@ func runUI() {
 	if timer, _, err := user32.NewProc("SetTimer").Call(hwnd, 1, 80, 0); timer == 0 {
 		panic(err)
 	}
-	go serve(ctx, d.events)
+	labelText(d.relay, relay)
+	d.startSession(connectionChoice{relay: relay})
+	defer func() { d.cancel() }()
 
 	var m winMessage
 	for {

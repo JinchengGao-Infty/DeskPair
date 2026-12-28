@@ -1,16 +1,3 @@
---- a/host/internal/server.go
-+++ b/host/internal/server.go
-@@ -778,6 +778,10 @@
- // handler with no trackers -- a test's -- admits everything. The host door
- // admits its clients the same way, with its own tracker.
- func (h *sessionHandler) admitGuest(sess gssh.Session, requestType string) bool {
-+	// DeskPair: accept only non-interactive requests reviewed by the host.
-+	if _, _, pty := sess.Pty(); pty || requestType != "exec" {
-+		return false
-+	}
- 	if h.approvals != nil && !h.approvals.admitSession(sess) {
- 		return false
- 	}
 --- a/host/internal/guest_command.go
 +++ b/host/internal/guest_command.go
 @@ -384,7 +384,7 @@
@@ -66,15 +53,90 @@
 -	}
 -}
 +func prepareGuestCommand(cmd *exec.Cmd) {}
+--- a/host/internal/server.go
++++ b/host/internal/server.go
+@@ -47,6 +47,8 @@
+ var ErrSessionStopped = fmt.Errorf("session stopped: %w", context.Canceled)
+ 
+ type Server struct {
++	// DeskPair: the WireGuard listener gets the guest's own SSH signature.
++	WireGuardGuest bool
+ 	timing serverTiming
+ 	// onGuestPacer runs during setup, before the command or any join starts.
+ 	onGuestPacer func(*guestPacer)
+@@ -383,6 +385,7 @@
+ 
+ 	{
+ 		ph := publicKeyHandler{
++			WireGuardGuest: s.WireGuardGuest,
+ 			AuthorizedKeys: s.AuthorizedKeys,
+ 			CertAuthority:  s.GuestCertAuthority,
+ 			Logger:         s.Logger,
+@@ -778,6 +781,10 @@
+ // handler with no trackers -- a test's -- admits everything. The host door
+ // admits its clients the same way, with its own tracker.
+ func (h *sessionHandler) admitGuest(sess gssh.Session, requestType string) bool {
++	// DeskPair: accept only non-interactive requests reviewed by the host.
++	if _, _, pty := sess.Pty(); pty || requestType != "exec" {
++		return false
++	}
+ 	if h.approvals != nil && !h.approvals.admitSession(sess) {
+ 		return false
+ 	}
+@@ -949,6 +956,7 @@
+ }
+ 
+ type publicKeyHandler struct {
++	WireGuardGuest bool
+ 	AuthorizedKeys []ssh.PublicKey
+ 	// CertAuthority is the key allowed to have signed a guest's certificate.
+ 	// Nil refuses every guest.
+@@ -970,6 +978,17 @@
+ }
+ 
+ func (h *publicKeyHandler) HandlePublicKey(ctx gssh.Context, key gssh.PublicKey) bool {
++	// DeskPair: only the private WireGuard listener accepts direct SSH
++	// public keys. SSH verifies possession and every exec still requires
++	// local approval. The upstream relay's certificate policy is unchanged.
++	if h.WireGuardGuest {
++		if _, cert := key.(*ssh.Certificate); cert || ctx.User() != "deskpair" {
++			return false
++		}
++		auth := &server.AuthRequest{ClientVersion: ctx.ClientVersion()}
++		ctx.SetValue(authenticatedGuestKey{}, authenticatedGuest{auth, key})
++		return true
++	}
+ 	checker := server.UserCertChecker{IsUserAuthority: h.CertAuthority}
+ 	auth, pk, err := checker.Authenticate(ctx.User(), key)
+ 	if err != nil {
 --- a/host/host.go
 +++ b/host/host.go
-@@ -95,6 +95,9 @@
- 	// CertNotValidForServer; empty otherwise.
+@@ -96,7 +96,28 @@
  	Host string
  }
-+
-+// DeskPair: only available when the attended-mode patch has been applied.
-+type AttendedHost = Host
  
++// DeskPair: reuse the same exec policy and Windows job lifecycle inside
++// the private Tailcat network. No local attach door, tunnel or admin socket.
++func (c *Host) ServeWireGuard(ctx context.Context, guest net.Listener) error {
++	if c.PermissionChecker == nil || c.HostKey == nil {
++		return errors.New("attended session requires approval and host key")
++	}
++	s := internal.Server{
++		WireGuardGuest: true,
++		HostKey: c.HostKey, EventEmitter: emitter.New(1),
++		Command: c.Command, CommandDir: c.CommandDir, Logger: c.Logger,
++		KeepAliveDuration: c.KeepAliveDuration, HideClientIP: true,
++		SFTPDisabled: true, ForwardingDisabled: true,
++		PermissionChecker: c.PermissionChecker,
++		OnCommandStarted: c.CommandStartedCallback,
++		OnGuestServerStopped: c.OnGuestServerStopped,
++	}
++	return s.ServeWithContext(ctx, guest, nil)
++}
++
  type Host struct {
++	// DeskPair: end the direct session when its listener closes.
++	OnGuestServerStopped func(error)
  	Host string
+ 	// KeepAliveDuration paces the guest sshd's keepalive to each guest. The
+ 	// tunnel's own liveness is Reconnect's.
