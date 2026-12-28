@@ -1,0 +1,26 @@
+{
+  "RT_GROUP_ICON": {"APP": {"0000": ["deskpair.png"]}},
+  "RT_MANIFEST": {"#1": {"0409": {
+    "identity": {"name": "DeskPair", "version": "0.1.0.0"},
+    "description": "DeskPair attended PowerShell support",
+    "minimum-os": "win10",
+    "execution-level": "as invoker",
+    "ui-access": false,
+    "auto-elevate": false,
+    "dpi-awareness": "system",
+    "use-common-controls-v6": true
+  }}},
+  "RT_VERSION": {"#1": {"0000": {
+    "fixed": {"file_version": "0.1.0.0", "product_version": "0.1.0.0"},
+    "info": {"0409": {
+      "CompanyName": "DeskPair contributors",
+      "FileDescription": "DeskPair | Attended PowerShell support",
+      "FileVersion": "0.1.0",
+      "InternalName": "DeskPair",
+      "LegalCopyright": "Copyright 2026 DeskPair contributors",
+      "OriginalFilename": "DeskPair.exe",
+      "ProductName": "DeskPair",
+      "ProductVersion": "0.1.0"
+    }}
+  }}}
+}

@@ -1,0 +1,80 @@
+--- a/host/internal/server.go
++++ b/host/internal/server.go
+@@ -778,6 +778,10 @@
+ // handler with no trackers -- a test's -- admits everything. The host door
+ // admits its clients the same way, with its own tracker.
+ func (h *sessionHandler) admitGuest(sess gssh.Session, requestType string) bool {
++	// DeskPair: accept only non-interactive requests reviewed by the host.
++	if _, _, pty := sess.Pty(); pty || requestType != "exec" {
++		return false
++	}
+ 	if h.approvals != nil && !h.approvals.admitSession(sess) {
+ 		return false
+ 	}
+--- a/host/internal/guest_command.go
++++ b/host/internal/guest_command.go
+@@ -384,7 +384,7 @@
+ 	var ended, afterShutdown, endedInSession, observedOutcome atomic.Bool
+ 	var observedCode atomic.Int64
+ 	var joinedID string
+-	spec := guestProcessSpec{Argv: selection.Argv, Env: env, Dir: h.commandDir, ReadOnly: h.readonly,
++	spec := guestProcessSpec{Argv: selection.Argv, Env: env, Dir: h.commandDir, ReadOnly: true, // DeskPair: close stdin, discard further input.
+ 		onWait: func(waitErr error) {
+ 			afterShutdown.Store(h.order.commandEnded())
+ 			endedInSession.Store(h.ctx.Err() == nil)
+--- a/host/internal/guest_command_windows.go
++++ b/host/internal/guest_command_windows.go
+@@ -1,30 +1,24 @@
+ //go:build windows
+ 
++// DeskPair: only the built-in Windows PowerShell, independent of the
++// current directory and PATH. Never add remote input after approval.
+ package internal
+ 
+ import (
+ 	"os/exec"
+ 	"path/filepath"
+-	"strings"
+-	"syscall"
++
++	"golang.org/x/sys/windows"
+ )
+ 
+ func guestExecArgv(raw string) ([]string, error) {
+-	for _, name := range []string{"pwsh", "powershell"} {
+-		if path, err := exec.LookPath(name); err == nil {
+-			return []string{path, "-NoLogo", "-NoProfile", "-Command", raw}, nil
+-		}
++	dir, err := windows.GetSystemDirectory()
++	if err != nil {
++		return nil, err
+ 	}
+-	path, err := exec.LookPath("cmd.exe")
+-	if err != nil {
+-		path = "cmd.exe"
+-	}
+-	return []string{path, "/D", "/S", "/C", raw}, nil
++	path := filepath.Join(dir, "WindowsPowerShell", "v1.0", "powershell.exe")
++	return []string{path, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
++		"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); " + raw}, nil
+ }
+ 
+-func prepareGuestCommand(cmd *exec.Cmd) {
+-	if strings.EqualFold(filepath.Base(cmd.Path), "cmd.exe") && len(cmd.Args) == 5 && cmd.Args[1] == "/D" && cmd.Args[2] == "/S" && cmd.Args[3] == "/C" {
+-		// cmd.exe parses /C with its own quoting rules, rather than CommandLineToArgvW.
+-		cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: syscall.EscapeArg(cmd.Path) + ` /D /S /C "` + cmd.Args[4] + `"`}
+-	}
+-}
++func prepareGuestCommand(cmd *exec.Cmd) {}
+--- a/host/host.go
++++ b/host/host.go
+@@ -95,6 +95,9 @@
+ 	// CertNotValidForServer; empty otherwise.
+ 	Host string
+ }
++
++// DeskPair: only available when the attended-mode patch has been applied.
++type AttendedHost = Host
+ 
+ type Host struct {
+ 	Host string
