@@ -1,13 +1,13 @@
 # 使用自己的 DERP 服务器
 
-DeskPair v0.2.0 的加密模式兼容标准 [Tailscale DERP](https://github.com/tailscale/tailscale/tree/main/cmd/derper)。中继负责介绍两端和转发加密数据。SSH、PowerShell 和本地审批都留在用户设备上。
+DeskPair 的加密模式兼容标准 [Tailscale DERP](https://github.com/tailscale/tailscale/tree/main/cmd/derper)。中继负责介绍两端和转发加密数据。SSH、命令执行 和本地审批都留在用户设备上。
 
 ## 已经有中继
 
 1. 确认两端都能连接节点，且证书由本机信任的 CA 签发，域名与证书匹配。例如 `curl -fsS https://derp.example.org:8443/derp/probe` 应返回 HTTP 200。
-2. 在窗口的「DERP 中继」填入 `derp.example.org:8443`。默认 TCP 443 可省略。只填 DNS 域名和可选端口，不能包含协议、路径或用户信息。
-3. 点「应用并重连」，将新的完整邀请私下发给协助端。节点信息随邀请传递。旧邀请不会迁移。
-4. 协助端用邀请中的 `tailcat ssh` 请求 `Get-Date`。被协助者核对指纹并批准。观察窗口上的「DERP 中继」或「P2P 直连」。HTTP 探测成功只能说明入口可访问，实际命令返回才能确认两端可用。
+2. 在图形界面的「DERP 中继」填入 `derp.example.org:8443`。默认 TCP 443 可省略。只填 DNS 域名和可选端口，不能包含协议、路径或用户信息。
+3. 点「应用并重连」。终端用户启动时加 `--relay derp.example.org:8443`。将新的完整邀请私下发给协助端。节点信息随邀请传递。旧邀请不会迁移。
+4. 协助端用邀请中的 `tailcat ssh` 请求 `Get-Date`（Windows）或 `date`（Mac、Linux）。被协助者核对指纹并批准。观察窗口或终端上的「DERP 中继」或「P2P 直连」。HTTP 探测成功只能说明入口可访问，实际命令返回才能确认两端可用。
 
 自动选择使用 Tailcat 公共节点。手动选择只影响应用设置后的新会话。普通双击重启会恢复自动选择。若要让首次连接就走自建节点，在快捷方式的目标路径后面追加 ` --relay derp.example.org:8443`。中继无法访问时会显示错误，不会自动回落到公共节点。
 

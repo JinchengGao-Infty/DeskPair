@@ -68,7 +68,7 @@ func (a *approvals) encrypted(h *host.Host, stop context.CancelFunc, relay strin
 		return err
 	}
 	// This listener exists exclusively inside the WireGuard network. It does
-	// not open the Windows SSH port or forward to any local daemon.
+	// not open the system SSH port or forward to any local daemon.
 	ln, err := tc.Listen(initCtx, "tcp", ":22")
 	if err != nil {
 		return err
@@ -77,7 +77,7 @@ func (a *approvals) encrypted(h *host.Host, stop context.CancelFunc, relay strin
 	defer ln.Close()
 	cancel()
 	h.CommandStartedCallback = func() {
-		a.send(event{kind: "ready", text: "tailcat ssh deskpair@" + string(tc.TailcatAddr()) + " Get-Date"})
+		a.send(event{kind: "ready", text: "tailcat ssh deskpair@" + string(tc.TailcatAddr()) + " " + exampleCommand})
 	}
 	h.OnGuestServerStopped = func(error) { stop() }
 	ctx, finish := context.WithCancel(a.ctx)

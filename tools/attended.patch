@@ -140,3 +140,25 @@
  	Host string
  	// KeepAliveDuration paces the guest sshd's keepalive to each guest. The
  	// tunnel's own liveness is Reconnect's.
+--- a/host/internal/guest_command_unix.go
++++ b/host/internal/guest_command_unix.go
+@@ -2,16 +2,10 @@
+ 
+ package internal
+ 
+-import (
+-	"os"
+-	"os/exec"
+-)
++import "os/exec"
+ 
++// DeskPair: expose the same shell for every attended Unix command.
+ func guestExecArgv(raw string) ([]string, error) {
+-	shell := os.Getenv("SHELL")
+-	if shell == "" {
+-		shell = "/bin/sh"
+-	}
+-	return []string{shell, "-c", raw}, nil
++	return []string{"/bin/sh", "-c", raw}, nil
+ }
+ func prepareGuestCommand(*exec.Cmd) {}

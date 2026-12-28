@@ -11,7 +11,7 @@ https://github.com/owenthereal/upterm/tree/v0.41.1
 
 DeskPair modifies Upterm's guest command handling to reject interactive
 input and pseudo-terminal (PTY) requests and to use the built-in Windows
-PowerShell executable for approved commands. The encrypted path uses a
+PowerShell executable on Windows and /bin/sh on macOS and Linux. The encrypted path uses a
 private Tailcat listener with direct SSH key verification and local review.
 Upterm's existing certificate policy is retained for legacy relay sessions.
 
@@ -19,7 +19,7 @@ DeskPair uses Tailcat v0.8.0 by Tailscale Inc and contributors (BSD-3-Clause).
 https://github.com/tailscale/tailcat/tree/v0.8.0
 
 See THIRD_PARTY.txt for the Go runtime and dependency licenses, copyright
-notices and links to the source archives used for the Windows build.
+notices and links to the source archives used for the platform builds.
 
 Unicode data used by the terminal and text processing libraries
 https://www.unicode.org/license.txt
